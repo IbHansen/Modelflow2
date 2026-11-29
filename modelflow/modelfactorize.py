@@ -616,7 +616,7 @@ def _labelframe(labels, idx):
     return pd.DataFrame({'name' if labels is not None else 'position': picked})
 
 
-def weak_directions(A, k=3, rows=None, cols=None, iterations=50, tol=1e-6, top=30, seed=0, verbose=False):
+def weak_directions(A, k=3, rows=None, cols=None, iterations=50, tol=1e-4, top=30, seed=0, verbose=False):
     """The k directions in which the Jacobian J is closest to singular, and the equations and variables in them.
 
     A        the Jacobian (a sparse matrix), or a solve function from make_solver. A solve function of
@@ -646,6 +646,12 @@ def weak_directions(A, k=3, rows=None, cols=None, iterations=50, tol=1e-6, top=3
     The Jacobian is the one the factorization was made from: for a stacked Newton solve usually the derivatives
     at the start of the solve (the baseline), not at the solution.
 
+    Size. Besides the factorization (reused for 'normal') it keeps n x (k+2) vectors and the labels: for the
+    stacked MAKRO core (about 400 000 unknowns) a few hundred MB. A step costs one solve with k+2 right hand
+    sides, measured at 2-3 times a solve with one; a weak direction that stands out converges in 5-10 steps,
+    one close to the next takes up to `iterations`. With another factorizer than 'normal' J'J is factorized once
+    more, and both factorizations are in memory while this runs.
+
     Returns a WeakDirections; print it for a summary, .table(direction, 'equations' or 'variables', by=...)
     for one direction."""
     import pandas as pd
@@ -667,7 +673,7 @@ def weak_directions(A, k=3, rows=None, cols=None, iterations=50, tol=1e-6, top=3
     for what, lab, n in (('rows', rows, n_rows), ('cols', cols, n_cols)):
         if lab is not None and len(lab) != n:
             raise ValueError(f'weak_directions: {len(lab)} labels for {n} {what}')
-    S = ns.AsT.T.tocsr()                                    # Dr J Dc
+    S = ns.AsT.T                                            # Dr J Dc (a csc view, no copy)
     kk = min(k + 2, n_cols)
     rng = np.random.default_rng(seed)
     V = np.linalg.qr(rng.standard_normal((n_cols, kk)))[0]
