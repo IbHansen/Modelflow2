@@ -40,6 +40,11 @@ is dropped with a note on an older MKL.
 The solve functions are bound methods; the object behind (``solve.__self__``) has ``info`` (a text on the
 factorization) and ``last`` (relative linear residual and number of refinements of the latest solve).
 
+Which equations make the Jacobian badly conditioned: ``weak_directions(J or solve, k)`` finds the k smallest
+singular values of the scaled Jacobian and the equations and variables in their singular vectors, with inverse
+iteration on the 'normal' factors; ``model_weak_directions(mmodel)`` does it for the stacked Jacobian that
+newtonstack_ng keeps after a solve, labelled (period, equation) and (period, variable).
+
 Run as a script this file is the MUMPS helper process (one command per line on stdin, one answer line on stdout)::
 
     factor <A.npz>            -> ok <the info text>
@@ -547,6 +552,285 @@ def release(solve):
     owner = getattr(solve, '__self__', None)
     if owner is not None and callable(getattr(owner, 'release', None)):
         owner.release()
+
+
+class WeakDirections:
+    """The result of weak_directions: the directions in which a Jacobian is closest to singular.
+
+    sigma            the k smallest singular values of the scaled Jacobian S = Dr J Dc, smallest first
+    sigma_max        the largest singular value of S (estimated with a few power steps)
+    cond             sigma_max / sigma[0]: the condition number of S (the one the normal equations square)
+    equations        long DataFrame: direction, sigma, the row label (per, name or label), weight = the square of
+                     the left singular vector (sums to 1 over all rows of a direction), rowmax = the largest
+                     |derivative| in the row before scaling. Only the `top` largest weights of each direction
+    variables        the same for the columns: weight = the square of the right singular vector, colnorm = the norm
+                     of the row-scaled column
+    equations_by_name, variables_by_name   the weights summed over the periods (and the elements, by='stem'),
+                     per direction, largest first: which equation or variable it is, whatever the period
+    u, v             the singular vectors themselves (rows x k, columns x k), for own analysis
+    residual         |S'u - sigma v| / sigma_max per direction: near 0 when the pair is converged
+    method           what the inverse iteration used: the 'normal' factors or an LU of J
+
+    A sigma[0] near rounding (about 1e-16 x sigma_max) means J is singular in floating point: the Cholesky factors
+    of S'S are then unreliable and the vectors of that direction may be too.
+
+    A direction with a small weight spread over many entries is a property of the whole system (for a stacked
+    model often the horizon: discounting, terminal conditions); one with a few large weights points at those
+    equations and variables."""
+
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+    def table(self, direction=0, kind='equations', by='name', top=None):
+        """The weights of one direction: kind 'equations' or 'variables', by 'name' (summed over periods), 'stem'
+        (also over the elements, the part of the name before __) or None (every period apart)"""
+        import pandas as pd
+        names = self.row_names if kind == 'equations' else self.col_names
+        if by is None or names is None:
+            df = getattr(self, kind)
+            return df[df.direction == direction].head(top or self.top)
+        if by not in ('name', 'stem'):
+            raise ValueError(f"by={by!r}: use 'name', 'stem' or None")
+        vec = (self.u if kind == 'equations' else self.v)[:, direction]
+        key = names if by == 'name' else pd.Index([str(x).split('__')[0] for x in names])
+        w = pd.Series(vec ** 2, index=key)
+        df = w.groupby(level=0).agg(['sum', 'count']).rename(columns={'sum': 'weight', 'count': 'entries'})
+        df.index.name = by
+        return df.sort_values('weight', ascending=False).head(top or self.top)
+
+    def __repr__(self):
+        lines = [f'Weak directions of a {self.shape[0]:,} x {self.shape[1]:,} Jacobian (scaled as factorizer=\'normal\' '
+                 f'does, {self.method}): condition number about {self.cond:.3g}, sigma_max {self.sigma_max:.3g}']
+        for i, sig in enumerate(self.sigma):
+            lines.append(f'\ndirection {i}: sigma {sig:.3g} (residual {self.residual[i]:.1g})')
+            for kind in ('equations', 'variables'):
+                t = self.table(i, kind, top=5)
+                lines.append(f'  {kind:<10} ' + ', '.join(f'{n} {w:.2f}' for n, w in t['weight'].items()))
+        return '\n'.join(lines)
+
+
+def _labelframe(labels, idx):
+    """A DataFrame of the labels at the positions idx: per and name for (per, name) tuples, else label"""
+    import pandas as pd
+    picked = [labels[i] for i in idx] if labels is not None else list(idx)
+    if picked and all(isinstance(x, tuple) and len(x) == 2 for x in picked):
+        return pd.DataFrame(picked, columns=['per', 'name'])
+    return pd.DataFrame({'name' if labels is not None else 'position': picked})
+
+
+def _scaling(A):
+    """The scaling of factorizer='normal': rows to largest element 1 (dr), then columns to norm 1 (dc)"""
+    rowmax = np.asarray(abs(A).max(axis=1).todense()).ravel()
+    if not rowmax.all():
+        raise ValueError('the Jacobian has an empty row, the system is singular')
+    dr = 1 / rowmax
+    colnorm = np.sqrt(np.asarray((sps.diags(dr) @ A).multiply(sps.diags(dr) @ A).sum(axis=0)).ravel())
+    if not colnorm.all():
+        raise ValueError('the Jacobian has an empty column, the system is singular')
+    return dr, 1 / colnorm
+
+
+def _weak_backend(A, lu, verbose):
+    """S = Dr J Dc, dr, dc and inv(V) = (S'S)^-1 V for weak_directions, from what the caller has"""
+    def from_normal(ns):
+        def inv(V):
+            W = ns.s.solve(ns.U, np.ascontiguousarray(V))
+            return W.reshape(V.shape)
+        return dict(S=ns.AsT.T, dr=ns.dr, dc=ns.dc, inv=inv, method='normal (Cholesky of S\'S)')
+
+    def from_lu(J, lu):
+        solve = getattr(lu, 'solve', lu)
+        J = sps.csr_matrix(J)
+        dr, dc = _scaling(J)
+        S = (sps.diags(dr) @ J @ sps.diags(dc)).tocsr()
+
+        def inv(V):                                         # S^-1 S^-T V with S^-1 z = J^-1(z/dr)/dc
+            Y = solve(np.ascontiguousarray(V / dc[:, None]), trans='T') / dr[:, None]
+            return solve(np.ascontiguousarray(Y / dr[:, None])) / dc[:, None]
+        return dict(S=S, dr=dr, dc=dc, inv=inv, method='LU of J (J^-1 and J^-T)')
+
+    def from_matrix(J):
+        try:
+            _pypardiso()
+            return from_normal(NormalSolver(J, verbose))
+        except ImportError:
+            import scipy.sparse.linalg as spl
+            return from_lu(J, spl.splu(sps.csc_matrix(J)))
+
+    owner = getattr(A, '__self__', None)
+    if lu is not None:
+        if callable(A) and owner is not None:
+            raise ValueError('weak_directions: with lu= give the matrix as A')
+        return from_lu(A, getattr(lu, '__self__', lu))
+    if owner is not None:                                   # a solve function
+        if owner.__dict__.get('released') if hasattr(owner, '__dict__') else False:
+            raise RuntimeError('weak_directions: this factorization has been released')
+        if isinstance(owner, NormalSolver):
+            return from_normal(owner)
+        if getattr(owner, 'A', None) is not None:
+            return from_matrix(owner.A)
+        raise ValueError('weak_directions: this solve function does not hold its matrix, give the matrix '
+                         '(and lu= for a SuperLU)')
+    if callable(A):
+        raise ValueError('weak_directions: this solve function does not hold its matrix, give the matrix')
+    return from_matrix(A)
+
+
+def weak_directions(A, k=3, rows=None, cols=None, iterations=50, tol=1e-4, top=30, seed=0, verbose=False,
+                    lu=None):
+    """The k directions in which the Jacobian J is closest to singular, and the equations and variables in them.
+
+    A        the Jacobian (a sparse matrix), or a solve function from make_solver. What is factorized:
+               a solve of factorizer='normal'   nothing, its Cholesky factors of S'S are used
+               the matrix and lu=               nothing: lu is a scipy SuperLU of the matrix (or its .solve), as
+                                                factorizer=None (SuperLU) keeps it; J^-1 and J^-T come from it
+               a solve of 'pardiso' or 'mumps'  the matrix it holds is factorized once more
+               only the matrix                  'normal' when pypardiso is installed, else SuperLU (scipy)
+             A SuperLU or UMFPACK solve function alone does not hold the matrix: give the matrix (and lu).
+    lu       a scipy.sparse.linalg.SuperLU of A, or its solve method
+    k        the number of directions (smallest singular values)
+    rows, cols   labels of the rows (equations) and columns (variables), e.g. (period, name) tuples; see
+             model_weak_directions for a stacked model
+    iterations, tol   the inverse iteration stops after `iterations` steps, or when the k singular values change
+             less than `tol` (relative) from one step to the next
+    top      how many of the largest weights of each direction are kept in the tables
+
+    The method. The Jacobian is scaled as factorizer='normal' does, S = Dr J Dc (rows scaled to largest element 1, columns
+    to norm 1); the conditioning of S is what decides how hard the Newton step is. Block inverse iteration
+    V <- (S'S)^-1 V - with the Cholesky factors of S'S, or with an LU of J as S^-1 S^-T V - converges to the right singular vectors of the smallest
+    singular values of S; a Rayleigh-Ritz step with S itself gives the singular values and the left singular
+    vectors u = S v / sigma. Each step is one solve with the factors (k + 2 right hand sides, two more than asked
+    for, so the k-th converges too). The factors of S'S lose accuracy for a small sigma, but inverse iteration
+    only needs the direction, and sigma is computed with S, not with the factors.
+
+    How to read it. A row (equation) with a large weight in u and a column (variable) with a large weight in v
+    take part in the near-dependence: changing the variables along v changes the equations only by sigma.
+    Typical causes: two equations that say almost the same, a variable that hardly enters any equation (a small
+    colnorm), units far apart (rowmax), or - in a stacked model - a slow mode through the whole horizon.
+
+    The Jacobian is the one the factorization was made from: for a stacked Newton solve usually the derivatives
+    at the start of the solve (the baseline), not at the solution.
+
+    Size. Besides the factorization (reused for 'normal') it keeps n x (k+2) vectors and the labels: for the
+    stacked MAKRO core (about 400 000 unknowns) a few hundred MB. A step costs one solve with k+2 right hand
+    sides, measured at 2-3 times a solve with one; a weak direction that stands out converges in 5-10 steps,
+    one close to the next takes up to `iterations`. With another factorizer than 'normal' J'J is factorized once
+    more, and both factorizations are in memory while this runs.
+
+    Returns a WeakDirections; print it for a summary, .table(direction, 'equations' or 'variables', by=...)
+    for one direction."""
+    import pandas as pd
+    backend = _weak_backend(A, lu, verbose)
+    S, dr, dc, inv = backend['S'], backend['dr'], backend['dc'], backend['inv']
+    n_rows, n_cols = S.shape
+    for what, lab, n in (('rows', rows, n_rows), ('cols', cols, n_cols)):
+        if lab is not None and len(lab) != n:
+            raise ValueError(f'weak_directions: {len(lab)} labels for {n} {what}')
+    kk = min(k + 2, n_cols)
+    rng = np.random.default_rng(seed)
+    V = np.linalg.qr(rng.standard_normal((n_cols, kk)))[0]
+    old = None
+    t0 = time.time()
+    for it in range(1, iterations + 1):
+        W = inv(V)
+        if not np.isfinite(W).all():
+            raise ArithmeticError('weak_directions: the solve with the factors gave missing values')
+        V = np.linalg.qr(W)[0]
+        Uk, sig, Wt = np.linalg.svd(S @ V, full_matrices=False)   # Rayleigh-Ritz with S itself
+        sig = sig[::-1][:k]
+        if old is not None and np.all(np.abs(sig - old) <= tol * np.maximum(sig, 1e-300)):
+            break
+        old = sig
+    Uk, s_all, Wt = np.linalg.svd(S @ V, full_matrices=False)
+    order = np.argsort(s_all)[:k]
+    sigma = s_all[order]
+    v = (V @ Wt.T)[:, order]
+    u = Uk[:, order]
+    x = rng.standard_normal(n_cols)                         # sigma_max with power steps on S'S
+    smax = 0.0
+    for _ in range(30):
+        y = S.T @ (S @ x)
+        new = np.sqrt(np.linalg.norm(y) / max(np.linalg.norm(x), 1e-300))
+        x = y / max(np.linalg.norm(y), 1e-300)
+        if abs(new - smax) <= 1e-3 * new:
+            smax = new
+            break
+        smax = new
+    # how good the pairs are: S v = sigma u holds by construction, S'u = sigma v only when converged
+    residual = np.array([np.linalg.norm(S.T @ u[:, i] - sigma[i] * v[:, i]) for i in range(k)]) / max(smax, 1e-300)
+    if verbose:
+        print(f'weak_directions: {it} inverse iteration steps, {time.time() - t0:.1f} s, '
+              f'residual {residual.max():.2g}', flush=True)
+
+    def long(vec, labels, scale, scalename):
+        parts = []
+        for i in range(vec.shape[1]):
+            w = vec[:, i] ** 2
+            idx = np.argsort(w)[::-1][:top]
+            df = _labelframe(labels, idx)
+            df.insert(0, 'sigma', sigma[i])
+            df.insert(0, 'direction', i)
+            df['weight'] = w[idx]
+            df['sign'] = np.sign(vec[idx, i])
+            df[scalename] = scale[idx]
+            parts.append(df)
+        return pd.concat(parts, ignore_index=True)
+
+    def name_index(labels):
+        if labels is None:
+            return None
+        return pd.Index([x[1] if isinstance(x, tuple) and len(x) == 2 else x for x in labels])
+
+    def by_name(vec, labels):
+        if labels is None:
+            return None
+        names = name_index(labels)
+        frames = {}
+        for i in range(vec.shape[1]):
+            frames[i] = pd.Series(vec[:, i] ** 2, index=names).groupby(level=0).sum().sort_values(
+                ascending=False).head(top)
+        return pd.concat(frames, names=['direction', 'name']).rename('weight').reset_index()
+
+    rowmax = 1 / dr
+    colnorm = 1 / dc
+    return WeakDirections(
+        shape=(n_rows, n_cols), k=k, top=top, iterations=it, sigma=sigma, sigma_max=smax, residual=residual,
+        cond=smax / sigma[0] if sigma[0] > 0 else np.inf, u=u, v=v,
+        equations=long(u, rows, rowmax, 'rowmax'), variables=long(v, cols, colnorm, 'colnorm'),
+        equations_by_name=by_name(u, rows), variables_by_name=by_name(v, cols),
+        row_names=name_index(rows), col_names=name_index(cols), method=backend['method'])
+
+
+def model_weak_directions(mmodel, k=3, **options):
+    """weak_directions of the stacked Jacobian that the stacked Newton solver (newtonstack_ng) holds for mmodel
+    after a solve, with the rows labelled (period, equation) and the columns (period, variable).
+
+    An equation is named by its variable, an implicit one by its residual (X___RES); the columns are the
+    variables the model determines (X for X___RES). With split=1 only the stacked core is in the matrix.
+    The factorization is the one the solver keeps (m.ng_stacksolver): with factorizer='normal' or None
+    (SuperLU, e.g. FRB/US MCE) nothing is factorized again; with UMFPACK the matrix is factorized once more. It belongs to the derivatives the solver calculated last, as a rule at the start of the
+    solve. options go to weak_directions (rows and cols are set here).
+
+        mmakro(alt, 2030, 2129, solver='newtonstack_ng', factorizer={'method': 'normal'})
+        wd = modelfactorize.model_weak_directions(mmakro, k=3)
+        print(wd)                                            # a summary
+        wd.table(0, 'equations', by='stem')                  # direction 0 by equation, summed over periods
+        wd.equations.query('direction == 0')                 # every period apart
+
+    For one period of a model solved period by period, call weak_directions with the matrix and the labels."""
+    diff = getattr(mmodel, 'ng_newton_diff_stack', None)
+    solve = getattr(mmodel, 'ng_stacksolver', None)
+    if diff is None or solve is None:
+        raise ValueError('model_weak_directions: solve the model with solver=\'newtonstack_ng\' first')
+    periods = list(getattr(mmodel, 'ng_old_stack_periode', mmodel.current_per))
+    rows = [(p, e) for p in periods for e in diff.endovar]
+    cols = [(p, v) for p in periods for v in diff.declared_endo_list]
+    owner = getattr(solve, '__self__', None)
+    if owner is not None and getattr(owner, 'A', None) is not None:          # pardiso, normal, mumps
+        return weak_directions(solve, k, rows=rows, cols=cols, **options)
+    import scipy.sparse.linalg as spl
+    lu = owner if isinstance(owner, spl.SuperLU) else None                 # factorizer=None keeps a SuperLU
+    return weak_directions(diff.stacked, k, rows=rows, cols=cols, lu=lu, **options)
 
 
 if __name__ == '__main__':            # the MUMPS helper process
