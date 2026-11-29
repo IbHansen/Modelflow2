@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Smoke test of modelfactorize.weak_directions and model_weak_directions (needs pypardiso).
+FRB/US MCE (modeltest/data/frbusmcetest.pcim, SuperLU) was checked by hand: 2 s, direction 0 is ZEH.
 
 A near-duplicate equation and a near-duplicate variable are planted in a random sparse matrix; the smallest
 singular value must agree with a dense SVD and the planted entries must carry the weight. Then a small
@@ -74,10 +75,19 @@ check('column defect: sigma as dense SVD', np.allclose(wd.sigma, dense[:2], rtol
 check('column defect: V9 and V60 in period 12', set(zip(top.per, top.name)) == {(12, 'V9'), (12, 'V60')}
       and top.weight.sum() > 0.99, str(top[['per', 'name', 'weight']].values.tolist()))
 
-#%% a matrix and a pardiso solve function are accepted too
+#%% a matrix and a pardiso solve function are accepted too, and a SuperLU (LU of J, no new factorization)
+import scipy.sparse.linalg as spl                                    # noqa: E402
 wd2 = mf.weak_directions(A.tocsr(), k=1)
 wd3 = mf.weak_directions(mf.make_solver(A.tocsr(), 'pardiso'), k=1)
 check('matrix and pardiso input', np.allclose([wd2.sigma[0], wd3.sigma[0]], dense[0], rtol=1e-5))
+lu = spl.splu(A.tocsc())
+wd4 = mf.weak_directions(A.tocsr(), k=2, rows=ROWS, cols=COLS, lu=lu)
+top = wd4.table(0, 'variables', by=None, top=2)
+check('SuperLU: sigma as dense SVD, same variables', np.allclose(wd4.sigma, dense[:2], rtol=1e-5)
+      and set(zip(top.per, top.name)) == {(12, 'V9'), (12, 'V60')} and wd4.residual.max() < 1e-4,
+      f'{wd4.sigma} {wd4.method}')
+wd5 = mf.weak_directions(A.tocsr(), k=1, lu=lu.solve)
+check('SuperLU given as its solve method', np.allclose(wd5.sigma[0], dense[0], rtol=1e-5))
 
 #%% a stacked model: AA and BB are nearly the same equation
 m = model('''
@@ -97,6 +107,14 @@ check('model: AA and BB carry direction 0', set(eq.index[:2]) == {'AA', 'BB'} an
       and set(var.index[:2]) == {'AA', 'BB'}, str(eq.weight.head(3).round(4).to_dict()))
 check('model: labels are (period, name)', wd.equations.per.between(2001, 2029).all())
 print(wd)
+
+#%% the same model with the default factorizer (SuperLU): the LU the solver keeps is used
+m(df, 2001, 2029, solver='newtonstack_ng', silent=1, ljit=False, factorizer=None, max_iterations=20,
+  reset_options=True, newton_reset=1)
+wd_lu = mf.model_weak_directions(m, k=1)
+check('model, SuperLU: same direction and sigma', wd_lu.method.startswith('LU')
+      and set(wd_lu.table(0, 'equations').index[:2]) == {'AA', 'BB'}
+      and np.isclose(wd_lu.sigma[0], wd.sigma[0], rtol=1e-4), f'{wd_lu.sigma[0]:.4g} {wd.sigma[0]:.4g}')
 
 print(f'\n{sum(results.values())} of {len(results)} checks ok')
 if not all(results.values()):
