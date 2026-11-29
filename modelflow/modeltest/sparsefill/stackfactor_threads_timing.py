@@ -3,8 +3,13 @@ The number of MKL threads against the time of the PARDISO factorizations ('pardi
 jacobian of FRB/US MCE (modeltest/data/frbusmcetest.pcim, solved 2020q1-2120q4). For each thread count:
 
 * factor   -- modelfactorize.make_solver on the stacked jacobian alone, best of REPEAT
-* solve    -- one solve with those factors (incl. refinement), best of REPEAT
+* solve    -- one solve with those factors (incl. refinement or GMRES), best of REPEAT
+* steps    -- refinement / GMRES steps of that solve, and resid the relative linear residual it reached
 * rebuild  -- a solve of the shock with newton_reset=1 (jacobian built and factorized), best of REPEAT
+              (skipped when FULL_SOLVE is False)
+
+Each method is run in the VARIANTS of the solve: the default (repeated correction to refine_tol=1e-11), a looser
+refine_tol, GMRES (krylov=True), and GMRES with the looser refine_tol.
 
 Threads are set at runtime with MKL_Set_Num_Threads on the MKL that pypardiso loads, so the script needs pypardiso.
 The default (MKL's own choice, normally the physical cores) is the first row. No jit.
@@ -30,7 +35,14 @@ from modelclass import model
 
 print('modelclass imported from', modelclass.__file__)
 REPEAT = 3
-FACTORIZERS = ('pardiso', 'normal')
+FULL_SOLVE = True          # False: only factor/solve on the jacobian, much faster with many variants
+METHODS = ('pardiso', 'normal')
+VARIANTS = {'default': {},
+            'tol1e-9': {'refine_tol': 1e-9},
+            'krylov': {'krylov': True},
+            'krylov,tol1e-9': {'krylov': True, 'refine_tol': 1e-9}}
+FACTORIZERS = {(method, variant): {'method': method, **options}
+               for method in METHODS for variant, options in VARIANTS.items()}
 opts = dict(nonlin=15, max_iterations=300, nljit=0, chunk=30, stringjit=True, diff_ng=1)
 
 MKL = pypardiso.PyPardisoSolver().libmkl
@@ -79,8 +91,9 @@ print(f'stacked jacobian: n={A.shape[0]:,}, nnz={A.nnz:,}')
 #%% run
 rows = []
 try:
-    for factorizer in FACTORIZERS:
-        solve_model(factorizer)                                   # warm up
+    for (method, variant), factorizer in FACTORIZERS.items():
+        if FULL_SOLVE:
+            solve_model(factorizer)                               # warm up
         for n in THREADS:
             used = mkl_threads(n)
             factor, solve, rebuild = [], [], []
@@ -89,17 +102,21 @@ try:
                 factor.append(t)
                 t, x = timed(lambda: s(b))
                 solve.append(t)
+                _, steps = s.__self__.last                       # (relative residual, steps) of that solve
                 modelfactorize.release(s)
-                t, _ = timed(lambda: solve_model(factorizer))
-                rebuild.append(t)
+                if FULL_SOLVE:
+                    t, _ = timed(lambda: solve_model(factorizer))
+                    rebuild.append(t)
             resid = np.abs(A @ x - b).max() / np.abs(b).max()
-            rows.append(dict(factorizer=factorizer, threads=used, factor=min(factor), solve=min(solve),
-                             rebuild=min(rebuild), build=m.ng_stackbuildtime, resid=resid))
+            rows.append(dict(method=method, variant=variant, threads=used, factor=min(factor),
+                             solve=min(solve), steps=steps,
+                             rebuild=min(rebuild) if rebuild else np.nan,
+                             build=m.ng_stackbuildtime if rebuild else np.nan, resid=resid))
             print(rows[-1])
 finally:
     mkl_threads(DEFAULT)
 
-table = pd.DataFrame(rows).set_index(['factorizer', 'threads'])
+table = pd.DataFrame(rows).set_index(['method', 'variant', 'threads'])
 with pd.option_context('display.float_format', '{:,.3f}'.format, 'display.width', 160):
     print(table.drop(columns='resid'))
     print(table['resid'].map('{:.1e}'.format))
