@@ -669,6 +669,81 @@ class EquationError(SolveError, ValueError):
     The original exception is ``__cause__``. Also a ValueError, like the math domain error it wraps."""
 
 
+def _mean_cost(costs, key, value):
+    """nonlin='auto': exponential mean (weight 0.2 on the newest) of a measured cost in *costs*."""
+    costs[key] = value if key not in costs else 0.8 * costs[key] + 0.2 * value
+
+
+def _refresh_pays(rho, rhos, costs, margin, fresh_rate, conv=None, convs=None):
+    """nonlin='auto': the cost test. *rho* is the distance to convergence now (1 = converged),
+    *rhos* the earlier ones on the current Jacobian; the rate of convergence is measured on
+    *conv*/*convs* when given (the stacked solver: max |residual|, which a few rows with tiny
+    tolerances do not dominate), else on rho. When the last two steps both made progress (a
+    rate across a rise says nothing about the rate from here) and finishing on this Jacobian is predicted to take longer
+    than a new Jacobian plus the steps on it -- ``n_keep*t_it > margin*(t_ref + n_fresh*t_it)``
+    -- returns a dict with the numbers, else None (a rising residual is the stall rule's)."""
+    if conv is None:
+        conv, convs = rho, rhos
+    if (len(convs) < 2 or not conv < convs[-1] < convs[-2] or rho <= 1 or not convs[-2] > 0
+            or "t_ref" not in costs or "t_it" not in costs):
+        return None
+    q = (conv / convs[-2]) ** 0.5
+    if not q < 1:
+        return None
+    digits = np.log(rho)
+    n_keep = digits / -np.log(q)
+    q_fresh = costs.get("q_fresh", fresh_rate)
+    n_fresh = digits / -np.log(q_fresh)
+    keep_s = n_keep * costs["t_it"]
+    fresh_s = costs["t_ref"] + n_fresh * costs["t_it"]
+    if keep_s > margin * fresh_s:
+        return {"rate": q, "keep seconds": keep_s, "new seconds": fresh_s}
+    return None
+
+
+class _StallWatch:
+    """nonlin='auto': the stall rule. Keeps the best point (lowest distance to convergence
+    rho) seen on the current Jacobian. A stall is ``patience`` evaluations in a row without a
+    new best on a Jacobian from another point -- not a single rise, which a chord step often
+    makes before it falls steeply (FRB/US, PAK). ``see`` then returns 'back': go back to
+    ``best_y`` and make a new Jacobian there. When the Jacobian was made at the best point (a
+    new one there would be the same), the first evaluation that does not beat it returns
+    'here': make a new Jacobian at the current point, as Newton proper (GREU's CO2-tax shock
+    diverges x64 per step on the Jacobian of the start and converges with one made after the
+    first step)."""
+
+    def __init__(self, patience):
+        self.patience = max(int(patience), 1)
+        self.reset(jac_here=False)
+
+    def reset(self, jac_here):
+        """A new Jacobian; *jac_here*: it is made at the point evaluated next."""
+        self.best_rho, self.best_y, self.since = np.inf, None, 0
+        self.jac_here, self.jac_at_best = jac_here, False
+
+    def see(self, rho, y):
+        """Record an evaluation; returns None, or on a stall 'back' or 'here'."""
+        if np.isfinite(rho) and rho < self.best_rho:
+            self.best_rho, self.best_y, self.since = rho, np.array(y, dtype=float), 0
+            self.jac_at_best = self.jac_here
+        else:
+            self.since += 1
+        self.jac_here = False
+        if self.since == 0 or self.best_y is None:
+            return None
+        if self.jac_at_best:
+            # the full step from the point of the Jacobian did not lead on: out of Newton's
+            # region, the next step needs a Jacobian here (GREU's CO2 tax: one more chord
+            # step ran into non-finite residuals)
+            return "here" if np.isfinite(rho) else None
+        return "back" if self.since >= self.patience else None
+
+    def fresh_at_current(self, rho, y):
+        """A new Jacobian made at the point just seen (a cost refresh or 'here')."""
+        self.best_rho, self.best_y, self.since = rho, np.array(y, dtype=float), 0
+        self.jac_here, self.jac_at_best = False, True
+
+
 @dataclass
 class SolveContext:
     """Everything the shared setup produces and the core loop / teardown needs."""
@@ -720,7 +795,8 @@ class SolveContext:
     reason: "str | None" = None        # 'converged', 'max_iterations', 'non-finite residual', 'evaluation error'
     max_residual: "float | None" = None
     steps: "int | None" = None         # Newton steps taken
-    refreshes: int = 0                # Jacobian refreshes on stall (newton_stall_refresh)
+    refreshes: int = 0                # Jacobian refreshes on stall (newton_stall_refresh, nonlin='auto')
+    refresh_log: list = field(default_factory=list)   # nonlin='auto': one dict per refresh
     linesearch_steps: int = 0          # halved steps (line search, failed evaluations)
     # timing
     starttimesetup: float = 0.0
@@ -794,7 +870,15 @@ class SolverBase:
         return {"solver": type(self).__name__, "converged": bool(ctx.convergence),
                 "iterations": ctx.iteration if ctx.steps is None else ctx.steps,
                 "reason": ctx.reason, "max_residual": ctx.max_residual,
-                "refreshes": ctx.refreshes, "linesearch_steps": ctx.linesearch_steps}
+                "refreshes": ctx.refreshes, "linesearch_steps": ctx.linesearch_steps,
+                "refresh_log": ctx.refresh_log}
+
+    @staticmethod
+    def _no_auto_nonlin(nonlin):
+        """nonlin='auto' is so far only implemented for newton_ng."""
+        if isinstance(nonlin, str):
+            raise ValueError(f"nonlin={nonlin!r} is only implemented for newton_ng; use False or an "
+                             "integer here")
 
     @staticmethod
     def _opt(ctx, name, default):
@@ -1636,6 +1720,7 @@ class NewtonSolverOld(SolverBase):
         # not just the steps to be small
         newton_absconv = opt("newton_absconv", 0.001)
         nonlin = opt("nonlin", False)
+        self._no_auto_nonlin(nonlin)
         # nonlin decides ALL Jacobian refreshing (prepare only factorizes the
         # first period).  nonlin=N: carry the factorization forward, refresh
         # every N iterations plus the divergence-triggered refreshes.
@@ -2051,6 +2136,7 @@ class NewtonSolver(SolverBase):
             m.ng_newton_is_residual = np.array(
                 [v.endswith("___RES") for v in m.solveorder], dtype=bool)
             m.ng_newton_solverdic = None       # factorizations are stale too
+            m.ng_newton_costs = {}             # nonlin='auto' cost record
 
         # LU ordering / factorization engine: applied every call; cached
         # factorizations are dropped when they change
@@ -2060,16 +2146,22 @@ class NewtonSolver(SolverBase):
         if getattr(m, "ng_newton_factorkey", None) != factor_key:
             m.ng_newton_factorkey = factor_key
             m.ng_newton_solverdic = None
+            m.ng_newton_costs = {}
 
         # one Jacobian at the first period of the span; refreshed periods get
         # their own dict entries in iterate (kept across calls)
         if getattr(m, "ng_newton_solverdic", None) is None:
             m.ng_newton_solverdic = {}
+        if not hasattr(m, "ng_newton_costs"):
+            m.ng_newton_costs = {}
         if ctx.sol_periode[0] not in m.ng_newton_solverdic:
+            buildstart = time.perf_counter()
             m.ng_newton_solverdic.update(
                 m.ng_newton_diff.get_solve1per(
                     df=databank, periode=[ctx.sol_periode[0]],
                     is_residual_eq=m.ng_newton_is_residual))
+            # the cost of a refresh, for nonlin='auto'
+            _mean_cost(m.ng_newton_costs, "t_ref", time.perf_counter() - buildstart)
 
         ctx.solverdic = m.ng_newton_solverdic
         ctx.is_residual_eq = m.ng_newton_is_residual
@@ -2099,9 +2191,17 @@ class NewtonSolver(SolverBase):
         relconv = opt("relconv", DEFAULT_relconv)
         nonlin = opt("nonlin", False)
         # nonlin decides all Jacobian refreshing; nonlin=-N also refreshes
-        # before every period
-        per_refresh = bool(nonlin) and nonlin < 0
-        nonlin = abs(int(nonlin)) if nonlin else nonlin
+        # before every period; nonlin='auto' refreshes on a stall or when the
+        # measured costs say a new Jacobian is cheaper (_StallWatch, _refresh_pays)
+        auto = isinstance(nonlin, str)
+        if auto and nonlin.lower() != "auto":
+            raise ValueError(f"nonlin={nonlin!r}: use False, an integer N or -N, or 'auto'")
+        per_refresh = (not auto) and bool(nonlin) and nonlin < 0
+        nonlin = False if auto else (abs(int(nonlin)) if nonlin else nonlin)
+        margin = opt("newton_refresh_margin", 1.0)
+        fresh_rate = opt("newton_fresh_rate", 0.1)
+        patience = opt("newton_stall_patience", 2)
+        costs = m.ng_newton_costs
         timeit = opt("timeit", False)
         newtonalfa = opt("newtonalfa", 1.0)
         newtonnodamp = opt("newtonnodamp", 0)
@@ -2116,12 +2216,14 @@ class NewtonSolver(SolverBase):
 
         def refresh_solver():
             """Fresh Jacobian for the current period at the current state."""
+            buildstart = time.perf_counter()
             df_now = pd.DataFrame(values, index=ctx.databank.index,
                                   columns=ctx.databank.columns)
             new = m.ng_newton_diff.get_solve1per(
                 df=df_now, periode=[m.periode],
                 is_residual_eq=resmask)[m.periode]
             ctx.solverdic[m.periode] = new
+            _mean_cost(costs, "t_ref", time.perf_counter() - buildstart)
             return new
 
         solver = None
@@ -2142,11 +2244,19 @@ class NewtonSolver(SolverBase):
                 with m.timer(f"Jacobian for {m.periode}", timeit):
                     solver = refresh_solver()
 
+            # nonlin='auto' state of this period
+            rhos = []              # distance to convergence at each evaluation on the current J
+            stallwatch = _StallWatch(patience)
+            stallwatch.reset(jac_here=per_refresh)
+            learn_rate = False     # measure the rate of a fresh J over its first two steps
+
             converged = False
             residual = None
             iteration = -1
             newton_conv = np.inf
             for iteration in range(max_iterations):
+                t_start = time.perf_counter()
+                t_refresh = 0.0
                 with m.timer(f"sim per:{m.periode} it:{iteration}", timeit):
                     # evaluate the whole model at the current state
                     ctx.pro(values, outvalues, row, alfa)
@@ -2191,6 +2301,44 @@ class NewtonSolver(SolverBase):
                                 print(f"Updating Jacobian, iteration {iteration}")
                             solver = refresh_solver()
 
+                    if auto:
+                        # distance to convergence: 1 when every row passes
+                        rho = float(np.max(np.abs(residual) / np.maximum(tol, 1e-300)))
+                        if learn_rate and len(rhos) == 2 and rhos[0] > 0:
+                            _mean_cost(costs, "q_fresh",
+                                            min(max((rho / rhos[0]) ** 0.5, 1e-6), 0.99))
+                            learn_rate = False
+                        stall = stallwatch.see(rho, y_old)
+                        if stall:
+                            why = "stall" if stall == "back" else "stall here"
+                            info = {"best rho": stallwatch.best_rho, "rho": rho}
+                        else:
+                            info = _refresh_pays(rho, rhos, costs, margin, fresh_rate)
+                            why = "cost" if info else None
+                        if why:
+                            t0 = time.perf_counter()
+                            if why == "stall":
+                                # back to the best point on this J, a new J there
+                                values[row, newton_col_unknown] = stallwatch.best_y
+                            with m.timer("Updating Jacobian", timeit):
+                                solver = refresh_solver()
+                            t_refresh = time.perf_counter() - t0
+                            ctx.refreshes += 1
+                            ctx.refresh_log.append(
+                                {"period": m.periode, "iteration": iteration, "reason": why, **info})
+                            if not silent:
+                                print(f"{m.periode} it {iteration}: new Jacobian ({why}: "
+                                      + ", ".join(f"{k} {v:.3g}" for k, v in info.items()) + ")")
+                            learn_rate = True
+                            if why == "stall":
+                                rhos = []
+                                stallwatch.reset(jac_here=True)
+                                continue           # evaluate at the best point
+                            rhos = [rho]
+                            stallwatch.fresh_at_current(rho, y_old)
+                        else:
+                            rhos.append(rho)
+
                     update = solver(residual)
                     if not np.all(np.isfinite(update)):
                         raise ValueError(
@@ -2202,6 +2350,8 @@ class NewtonSolver(SolverBase):
                     values[row, newton_col_residual] = \
                         outvalues[row, newton_col_residual]
                     ctx.ittotal += 1
+                    if auto:
+                        _mean_cost(costs, "t_it", time.perf_counter() - t_start - t_refresh)
 
             # record the equation residual at the last iteration (opt-in)
             if keep_residual and residual is not None:
@@ -2491,6 +2641,7 @@ class NewtonFbminSolver(SolverBase):
         # break-even refresh interval is of the order of the feedback set size
         nonlin = opt("nonlin", (max(len(ctx.newton_col), 2)
                                 if jac_mode == "fd" else False))
+        self._no_auto_nonlin(nonlin)
         timeit = opt("timeit", False)
         newtonalfa = opt("newtonalfa", 1.0)
         newtonnodamp = opt("newtonnodamp", 0)
@@ -2671,6 +2822,20 @@ class NewtonStackSolver(SolverBase):
       renewed: the step is shortened (line search) or taken. Not below
       ``newton_absconv``. With a stored factorization this renews the Jacobian only
       when it stops working.
+    * ``nonlin='auto'``: a new Jacobian (1) at the point of the lowest max |residual| on the
+      current Jacobian when ``newton_stall_patience`` (2) evaluations in a row did not beat it
+      (``_StallWatch``: FRB/US rises x6-x19 after the first step on a stored Jacobian and then
+      falls x100, MAKRO's public investment and GREU's CO2 tax keep rising) -- at the current
+      point instead when the Jacobian was made at the best point; (2) at the point before a
+      step whose evaluation failed (``newton_stall_refresh`` defaults to 3); (3) at the current
+      point when the measured times (iteration, refresh) and the rate of max |residual| say a
+      new Jacobian is cheaper than going on (``_refresh_pays``; ``newton_refresh_margin``,
+      ``newton_fresh_rate``).  The costs are kept in ``model.ng_stack_costs``.
+    * ``newton_stop``: ``'rows'`` (default) stops when every equation row is within its
+      tolerance before a step -- ``___RES`` rows ``|G| <= newton_absconv``, normalized rows
+      ``|F(y)-y| <= relconv*max(|y|, absconv)``, as newton_ng -- and then takes that step;
+      ``'step'`` is the former rule (relconv on the step after it, and max |residual| <=
+      newton_absconv).
     * ``newton_raise=True``: a failed solve raises ``NotConvergedError`` /
       ``DivergedError`` (``.result`` is the frame, ``.status`` the record), an
       equation that raises gives ``EquationError`` (``__cause__`` the original).
@@ -2735,6 +2900,7 @@ class NewtonStackSolver(SolverBase):
                          "ng_old_stack_periode"):
                 if hasattr(m, attr):
                     delattr(m, attr)
+            m.ng_stack_costs = {}              # nonlin='auto' cost record
 
         # mask: which equation rows are residual (…___RES) form
         is_residual_eq = np.array(
@@ -2759,6 +2925,9 @@ class NewtonStackSolver(SolverBase):
             for attr in ("ng_stacksolver", "ng_old_stack_periode"):
                 if hasattr(m, attr):
                     delattr(m, attr)
+            m.ng_stack_costs = {}
+        if not hasattr(m, "ng_stack_costs"):
+            m.ng_stack_costs = {}
         m.ng_stackbuildtime = 0.0
         if not hasattr(m, "ng_stacksolver"):
             if not silent:
@@ -2770,15 +2939,19 @@ class NewtonStackSolver(SolverBase):
                 databank, ctx.is_residual_eq_stacked)
             m.ng_stackbuildtime = time.time() - buildstart
             m.ng_old_stack_periode = ctx.sol_periode.copy()
+            _mean_cost(m.ng_stack_costs, "t_ref", m.ng_stackbuildtime)
         elif opt("newton_reset", False) or not all(
                 m.ng_old_stack_periode[[0, -1]] == ctx.sol_periode[[0, -1]]):
             print("Creating new stacked Newton solver")
+            if not all(m.ng_old_stack_periode[[0, -1]] == ctx.sol_periode[[0, -1]]):
+                m.ng_stack_costs = {}          # the costs of another span
             ctx.diffcount += 1
             buildstart = time.time()
             m.ng_stacksolver = m.ng_getstacksolver(
                 databank, ctx.is_residual_eq_stacked)
             m.ng_stackbuildtime = time.time() - buildstart
             m.ng_old_stack_periode = ctx.sol_periode.copy()
+            _mean_cost(m.ng_stack_costs, "t_ref", m.ng_stackbuildtime)
 
         ctx.solver = m.ng_stacksolver
         ctx.newton_col = [databank.columns.get_loc(c)
@@ -2989,7 +3162,7 @@ class NewtonStackSolver(SolverBase):
                 "coupled": coupled}
 
     def iterate(self, ctx):
-        """Stacked Newton over the whole span (relative-change stop). The equation
+        """Stacked Newton over the whole span (stop rule: ``newton_stop``). The equation
         residual is recorded per period only when ``keep_residual`` is set (it is
         computed regardless, so this only skips storing it)."""
         m = ctx.model
@@ -3005,6 +3178,24 @@ class NewtonStackSolver(SolverBase):
         # newton_absconv -- see NewtonSolver.iterate
         newton_absconv = opt("newton_absconv", 0.001)
         nonlin = opt("nonlin", False)
+        # nonlin='auto': stall refresh (newton_stall_refresh defaults to 3) plus a
+        # refresh when the measured costs say a new Jacobian is cheaper (_refresh_pays)
+        auto = isinstance(nonlin, str)
+        if auto and nonlin.lower() != "auto":
+            raise ValueError(f"nonlin={nonlin!r}: use False, an integer N, or 'auto'")
+        if auto:
+            nonlin = False
+        margin = opt("newton_refresh_margin", 1.0)
+        fresh_rate = opt("newton_fresh_rate", 0.1)
+        patience = opt("newton_stall_patience", 2)
+        costs = m.ng_stack_costs
+        # stop rule: 'rows' (default) -- every equation row within its tolerance
+        # before the step (as newton_ng), then the step is taken; 'step' -- the
+        # former rule, the relconv step test after the step and max|residual| <=
+        # newton_absconv
+        stop_rule = opt("newton_stop", "rows")
+        if stop_rule not in ("rows", "step"):
+            raise ValueError(f"newton_stop={stop_rule!r}: use 'rows' or 'step'")
         timeit = opt("timeit", False)
         newtonalfa = opt("newtonalfa", 1.0)
         newtonnodamp = opt("newtonnodamp", 0)
@@ -3013,7 +3204,7 @@ class NewtonStackSolver(SolverBase):
         # robustness options, all off by default -- see the class docstring
         linesearch = opt("newton_linesearch", False)
         ls_min = opt("newton_ls_min", 1 / 16)
-        stall_refresh = int(opt("newton_stall_refresh", 0) or 0)
+        stall_refresh = int(opt("newton_stall_refresh", 3 if auto else 0) or 0)
         stall_ratio = opt("newton_stall_ratio", 1.0)
         newton_raise = opt("newton_raise", False)
 
@@ -3041,7 +3232,14 @@ class NewtonStackSolver(SolverBase):
         # built it at the start, None for one stored from an earlier solve. The
         # Jacobian is from the point before the last step exactly when this is 1.
         steps_on_jac = 0 if ctx.diffcount else None
+        rhos = []                          # nonlin='auto': distance to convergence on the current J
+        convs = []                         # nonlin='auto': max |residual| on the current J (the rate)
+        learn_rate = False                 # measure the rate of a fresh J over its first two steps
+        stallwatch = _StallWatch(patience)      # nonlin='auto': the best point (max |residual|) on this J
+        stallwatch.reset(jac_here=steps_on_jac == 0)
         for iteration in range(max_iterations):
+            t_start = time.perf_counter()
+            t_refresh = 0.0
             with m.timer(f"\nNewton it:{iteration}", timeit):
                 before = values[rowidx, colidx_endo]
                 refresh = False            # a new Jacobian at this point before the step
@@ -3090,7 +3288,7 @@ class NewtonStackSolver(SolverBase):
                             elif (linesearch and watch
                                   and newton_conv > (1 - 1e-4 * lam) * last_conv):
                                 failure = "no decrease"
-                            elif (stall_refresh and watch and halvings == 0
+                            elif (stall_refresh and watch and halvings == 0 and not auto
                                   and newton_conv > stall_ratio * last_conv):
                                 failure = "stall"
                         if failure is None:
@@ -3151,19 +3349,91 @@ class NewtonStackSolver(SolverBase):
                 if not silent:
                     print(f"Iteration  {iteration} Max residual "
                           f"{newton_conv:>{25},.{12}f}")
+                # the per-row test of newton_ng: ___RES rows absolute, normalized
+                # rows relative to the size of their unknown
+                tol = np.where(resmask, newton_absconv,
+                               relconv * np.maximum(np.abs(before), absconv))
+                rows_ok = stop_rule == "rows" and bool(np.all(np.abs(residual) <= tol))
+                cost_info = None
+                if auto:
+                    # distance to convergence: 1 when every row passes
+                    rho = float(np.max(np.abs(residual) / np.maximum(tol, 1e-300)))
+                    if learn_rate and len(convs) == 2 and convs[0] > 0:
+                        _mean_cost(costs, "q_fresh",
+                                   min(max((newton_conv / convs[0]) ** 0.5, 1e-6), 0.99))
+                        learn_rate = False
+                    # the stall rule on max |residual| (not rho: on MAKRO a few rows with tiny
+                    # tolerances make rho rise while the residual falls); patience, because
+                    # FRB/US rises x6-x19 on a stored J and then falls x100, while MAKRO's public
+                    # investment and GREU's CO2 tax keep rising
+                    if refresh:
+                        # a failed evaluation sent the iterate back: the new J is made here
+                        stallwatch.reset(jac_here=True)
+                        stallwatch.see(newton_conv, before)
+                    elif not rows_ok:
+                        stall = stallwatch.see(newton_conv, before)
+                        if stall == "here":
+                            # the J of the best point does not lead on: a new one here (below)
+                            cost_info = {"reason": "stall here",
+                                         "best max residual": stallwatch.best_rho,
+                                         "max residual": newton_conv}
+                        elif stall == "back":
+                            # back to the best point on this J, a new J there, evaluate there
+                            values[rowidx, colidx_endo] = stallwatch.best_y
+                            ctx.refreshes += 1
+                            ctx.refresh_log.append({"iteration": iteration, "reason": "stall",
+                                                    "best max residual": stallwatch.best_rho,
+                                                    "max residual": newton_conv})
+                            if not silent:
+                                print(f"No progress in {stallwatch.since} iterations (max residual "
+                                      f"{newton_conv:.3g}, best {stallwatch.best_rho:.3g}): new "
+                                      f"Jacobian at the best point")
+                            self._refresh_solver(ctx, values, resmask, iteration, timeit, silent)
+                            steps_on_jac = 0
+                            last_base = last_step = last_conv = None
+                            rhos, convs, learn_rate = [], [], True
+                            stallwatch.reset(jac_here=True)
+                            continue
+                        else:
+                            cost_info = _refresh_pays(rho, rhos, costs, margin, fresh_rate,
+                                                      newton_conv, convs)
                 # Jacobian refresh: on stall (above), or scheduled with nonlin --
                 # skipped when the equations already hold (max |residual| <=
                 # newton_absconv): the remaining step is tiny and the current
                 # Jacobian is good enough for it, while a rebuild (stacked
                 # derivatives + factorization) costs many times a whole iteration
+                t0 = time.perf_counter()
+                refreshed = True
                 if refresh:
                     ctx.refreshes += 1
+                    ctx.refresh_log.append({"iteration": iteration, "reason": "stall",
+                                            "max residual": newton_conv})
                     self._refresh_solver(ctx, values, resmask, iteration, timeit, silent)
                     steps_on_jac = 0
                 elif (iteration != 0 and nonlin and not (iteration % nonlin)
-                        and newton_conv > newton_absconv):
+                        and newton_conv > newton_absconv and not rows_ok):
                     self._refresh_solver(ctx, values, resmask, iteration, timeit, silent)
                     steps_on_jac = 0
+                elif cost_info:
+                    ctx.refreshes += 1
+                    cost_info = {"reason": "cost", **cost_info}
+                    ctx.refresh_log.append({"iteration": iteration, **cost_info})
+                    if not silent:
+                        print(f"New Jacobian ({cost_info['reason']}: " + ", ".join(
+                            f"{k} {v:.3g}" for k, v in cost_info.items() if k != "reason") + ")")
+                    self._refresh_solver(ctx, values, resmask, iteration, timeit, silent)
+                    steps_on_jac = 0
+                else:
+                    refreshed = False
+                t_refresh = time.perf_counter() - t0 if refreshed else 0.0
+                if auto:
+                    if refreshed:
+                        rhos, convs, learn_rate = [rho], [newton_conv], True
+                        if cost_info:
+                            stallwatch.fresh_at_current(newton_conv, before)
+                    else:
+                        rhos.append(rho)
+                        convs.append(newton_conv)
 
                 with m.timer("Update solution", timeit):
                     update = ctx.solver(residual)
@@ -3181,15 +3451,22 @@ class NewtonStackSolver(SolverBase):
                             [0, periode, int(iteration + 1)]
                             + [values[row, p] for p in ctx.dumpplac])
 
-                # same relative-change convergence test as the Gauss solvers
-                # -- AND the equations must actually hold (the step test
-                # cannot see unknowns below ``absconv``, e.g. saturated 0/1
-                # policy switches, whose stuck residuals it would silently
-                # declare converged)
-                after = values[rowidx, colidx_endo]
-                ctx.convergence, _ = self._relconv(before, after, absconv, relconv)
-                ctx.convergence = (ctx.convergence
-                                   and newton_conv <= newton_absconv)
+                if auto:
+                    _mean_cost(costs, "t_it", time.perf_counter() - t_start - t_refresh)
+
+                if stop_rule == "rows":
+                    # every row passed before this (final) step
+                    ctx.convergence = rows_ok
+                else:
+                    # same relative-change convergence test as the Gauss solvers
+                    # -- AND the equations must actually hold (the step test
+                    # cannot see unknowns below ``absconv``, e.g. saturated 0/1
+                    # policy switches, whose stuck residuals it would silently
+                    # declare converged)
+                    after = values[rowidx, colidx_endo]
+                    ctx.convergence, _ = self._relconv(before, after, absconv, relconv)
+                    ctx.convergence = (ctx.convergence
+                                       and newton_conv <= newton_absconv)
                 if ctx.convergence:
                     break
         ctx.iteration = iteration
@@ -3230,6 +3507,7 @@ class NewtonStackSolver(SolverBase):
             buildstart = time.time()
             ctx.solver = m.ng_getstacksolver(df_now, resmask)
             m.ng_stackbuildtime += time.time() - buildstart
+            _mean_cost(m.ng_stack_costs, "t_ref", time.time() - buildstart)
             m.ng_stacksolver = ctx.solver
             ctx.diffcount += 1
 
@@ -3681,6 +3959,7 @@ class NewtonStackFbminSolver(SolverBase):
         # the factorization like newtonstack does
         nonlin = opt("nonlin", (max(len(self.fb_rows), 2)
                                 if jac_mode == "fd" else False))
+        self._no_auto_nonlin(nonlin)
         # no scheduled solver refresh once the feedback equations hold
         # (max |residual| <= newton_absconv) -- see NewtonStackSolver.iterate
         newton_absconv = opt("newton_absconv", 0.001)
