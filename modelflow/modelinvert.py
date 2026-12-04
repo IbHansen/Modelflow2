@@ -253,7 +253,7 @@ class targets_instruments():
             
 
 
-COND_WARN = 1e4        # a warning when the sensitivity matrix is worse conditioned than this
+COND_WARN = 1e5        # a warning when the sensitivity matrix is worse conditioned than this
 MAX_HALVINGS = 5       # halvings of the instrument change when the model can not be solved with it
 
 
@@ -398,9 +398,12 @@ class targets_instruments_stacked(targets_instruments):
                     B[:, k * nins + i] = column.ravel()
 
         # -J^-1 B, rows of the targets
-        factorizer = self.solveopt.get('factorizer', self.savesolvearg.get('factorizer', None))
+        option = lambda name: self.solveopt.get(name, self.savesolvearg.get(name, None))
+        factorizer = option('factorizer')
         if factorizer in (None, 'superlu'):
-            X = spla.splu(J).solve(B)
+            # the ordering of the stacked solver: NATURAL keeps the band of the stacked Jacobian,
+            # COLAMD (SuperLU's default) is more than ten times slower on FRB/US
+            X = spla.splu(J, permc_spec=option('permc_spec') or 'NATURAL').solve(B)
         else:
             solve = modelfactorize.make_solver(J, factorizer)
             X = np.column_stack([solve(B[:, c]) for c in range(ncol)])
