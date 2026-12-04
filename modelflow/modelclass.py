@@ -9565,7 +9565,7 @@ class Solver_Mixin():
 
     def invert(self, databank, targets, instruments, silent=1,
                defaultimpuls=0.01, defaultconv=0.001, nonlin=False, maxiter=30, delay=0,varimpulse=False,progressbar = True, 
-               debug = False):
+               debug = False, stacked=None, solveopt=None):
         ''' 
      Solves a target instrument problem 
      
@@ -9617,15 +9617,29 @@ class Solver_Mixin():
               options to bring to the solver. The default is {}.
           varimpulse : TYPE, optional
               if True only update the current period, else update into the future. The default is False.
+              With stacked=True: if False the change in the last instrument period is carried into the future.
+          stacked : bool or None, optional
+              True: all target periods are found together, with the model solved over the whole sample
+              (modelinvert.targets_instruments_stacked). For models solved with stacked Newton, where
+              a target depends on instruments in later periods. None (default): True when the solver
+              (solveopt or the last solve) is one of the newtonstack solvers.
+          solveopt : dict, optional
+              options for the solves, e.g. {'solver': 'newtonstack_ng', 'factorizer': 'normal'}.
+              The default is the options of the last solve.
 
           Returns
           -------
           a dataframe with the result .
 '''
-        from modelinvert import targets_instruments
-        t_i = targets_instruments(databank, targets, instruments, self, silent=silent,delay=delay,varimpulse=varimpulse,
+        from modelinvert import targets_instruments, targets_instruments_stacked
+        solveopt = dict(solveopt or {})
+        if stacked is None:
+            solver = solveopt.get('solver', getattr(self, 'oldkwargs', {}).get('solver', ''))
+            stacked = str(solver).startswith('newtonstack')
+        t_i = (targets_instruments_stacked if stacked else targets_instruments)(
+                                  databank, targets, instruments, self, silent=silent,delay=delay,varimpulse=varimpulse,
                                   defaultimpuls=defaultimpuls, defaultconv=defaultconv, nonlin=nonlin, maxiter=maxiter,
-                                  progressbar=progressbar )
+                                  progressbar=progressbar, solveopt=solveopt )
         self.t_i = t_i
         self.t_i.debug = debug 
         res = t_i(delay=delay)
